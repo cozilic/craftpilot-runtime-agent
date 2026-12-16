@@ -58,6 +58,11 @@ PASSWORD_MAX_LENGTH = 256
 MAX_STATUS_USERS = 500
 MAX_SECRETS_USERS = 1000
 MAX_REVISION = 4294967295
+MAX_QUOTA_BYTES = 2**63 - 1
+# SFTPGo uppdaterar mappens använda utrymme själv för filer som skrivs via
+# SFTPGo. Filer som spelet eller panelen skriver räknas in först vid en
+# kvotskanning — därför en skanning per mapp med jämna mellanrum.
+QUOTA_SYNC_INTERVAL_SECONDS = 300.0
 
 USERNAME_RE = re.compile(r"^u[1-9][0-9]{0,18}$")
 SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -269,6 +274,11 @@ class SftpGoClient:
         path = "/api/v2/users/" + urllib.parse.quote(username, safe="")
         self._call("DELETE", path, allow_missing=True)
 
+    def scan_folder(self, name: str) -> None:
+        """Starta en kvotskanning av mappen (202/404/409 = ok)."""
+        path = "/api/v2/quotas/folders/" + urllib.parse.quote(name, safe="") + "/scan"
+        self._call("POST", path, allow_missing=True, allow_conflict=True)
+
     # -- transport ---------------------------------------------------------
 
     def _authenticate(self) -> str:
@@ -361,6 +371,7 @@ class SftpNode:
         self._last_status: list[dict[str, Any]] = []
         self._last_start_attempt = 0.0
         self._container_restarted = False
+        self._last_quota_scan: float | None = None
 
     # -- livscykel ---------------------------------------------------------
 
@@ -448,6 +459,7 @@ class SftpNode:
             if result.returncode != 0:
                 raise SftpError("could not start the SFTPGo container")
             self._container_restarted = True
+            self._last_quota_scan = None
             return
         self._create_container()
         self._container_restarted = True
@@ -492,6 +504,7 @@ class SftpNode:
         # hindra att masterns hemligheter hämtas igen.
         self._password_revisions.clear()
         self._last_status = []
+        self._last_quota_scan = None
 
     def _restart_container(self) -> None:
         """Ett startförsök per backoff-fönster när healthchecken fallerar."""
@@ -504,6 +517,7 @@ class SftpNode:
             result = self._docker(["docker", "start", self.settings.container_name], timeout=30)
             if result.returncode == 0:
                 self._container_restarted = True
+                self._last_quota_scan = None
                 LOGGER.info("sftp_container_restarted")
 
     # -- state-synk --------------------------------------------------------
@@ -544,6 +558,7 @@ class SftpNode:
 
         revision, users = self._parse_state(state)
         if revision == self._last_revision and not self._container_restarted:
+            self._sync_folder_quotas(users)
             return list(self._last_status)
 
         client = self._client_instance()
@@ -611,8 +626,17 @@ class SftpNode:
                 self._validate_mapped_path(mapped_path)
                 if folders.setdefault(name, mapped_path) != mapped_path:
                     raise SftpError("SFTP folder maps to more than one server path")
-                virtual_folders.append({"name": name, "virtual_path": f"/{name}"})
-                permissions[f"/{name}"] = ["*"]
+                virtual_folders.append({
+                    "name": name,
+                    "virtual_path": f"/{name}",
+                    "quota_size": folder["quota_bytes"],
+                    "quota_files": 0,
+                })
+                # SFTPGo stoppar skrivningar vid quota_size; read_only är
+                # säkerhetsnätet när servern redan ligger över kvoten.
+                permissions[f"/{name}"] = (
+                    ["list", "download"] if folder["read_only"] else ["*"]
+                )
 
             payload = {
                 "status": 1 if entry["enabled"] else 0,
@@ -649,6 +673,8 @@ class SftpNode:
                 client.delete_user(username)
                 next_revisions.pop(username, None)
 
+        self._sync_folder_quotas(users)
+
         if len(status_reports) > MAX_STATUS_USERS:
             LOGGER.warning("sftp_status_too_many_users count=%d", len(status_reports))
             status_reports = status_reports[:MAX_STATUS_USERS]
@@ -659,6 +685,24 @@ class SftpNode:
             self._last_revision = revision
             self._container_restarted = False
         return list(status_reports)
+
+    def _sync_folder_quotas(self, users: list[dict[str, Any]]) -> None:
+        """Låt SFTPGo skanna mapparnas faktiska utrymme (högst var 5:e minut)."""
+
+        names = sorted({folder["name"] for entry in users for folder in entry["folders"]})
+        if not names:
+            return
+        now = time.monotonic()
+        if (self._last_quota_scan is not None
+                and now - self._last_quota_scan < QUOTA_SYNC_INTERVAL_SECONDS):
+            return
+        self._last_quota_scan = now
+        client = self._client_instance()
+        for name in names:
+            try:
+                client.scan_folder(name)
+            except (SftpError, OSError, TimeoutError) as exc:
+                LOGGER.warning("sftp_quota_scan_failed folder=%s error=%s", name, str(exc)[:200])
 
     @staticmethod
     def _parse_state(state: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -704,7 +748,7 @@ class SftpNode:
             raw_folders = entry.get("folders")
             if not isinstance(raw_folders, list) or not raw_folders:
                 raise SftpError("SFTP state folders are invalid")
-            folders: list[dict[str, str]] = []
+            folders: list[dict[str, Any]] = []
             seen: set[str] = set()
             for folder in raw_folders[:1000]:
                 if not isinstance(folder, dict):
@@ -716,8 +760,20 @@ class SftpNode:
                     raise SftpError("SFTP state folder name is invalid")
                 if not isinstance(server_id, str) or not is_uuid(server_id):
                     raise SftpError("SFTP state folder server id is invalid")
+                quota_bytes = folder.get("quota_bytes", 0)
+                if (isinstance(quota_bytes, bool) or not isinstance(quota_bytes, int)
+                        or not 0 <= quota_bytes <= MAX_QUOTA_BYTES):
+                    raise SftpError("SFTP state folder quota is invalid")
+                read_only = folder.get("read_only", False)
+                if not isinstance(read_only, bool):
+                    raise SftpError("SFTP state folder read-only flag is invalid")
                 seen.add(name)
-                folders.append({"name": name, "server_id": server_id})
+                folders.append({
+                    "name": name,
+                    "server_id": server_id,
+                    "quota_bytes": quota_bytes,
+                    "read_only": read_only,
+                })
 
             parsed.append({
                 "username": username,

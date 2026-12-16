@@ -8,6 +8,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -103,6 +104,7 @@ class FakeClient:
         ]}}
         self.users = list(users or [])
         self.fail_status = fail_status
+        self.fail_scan = False
         self.calls: list[tuple] = []
 
     def status(self):
@@ -121,6 +123,11 @@ class FakeClient:
 
     def delete_user(self, username: str):
         self.calls.append(("delete", username))
+
+    def scan_folder(self, name: str):
+        if self.fail_scan:
+            raise sftp.SftpError("scan failed")
+        self.calls.append(("scan", name))
 
 
 def make_node(root: Path, runner: FakeDocker | None = None, client: FakeClient | None = None,
@@ -250,6 +257,7 @@ class SftpStateTests(unittest.TestCase):
         self.assertEqual([
             ("folder", "myserver", server_path(SERVER_ID)),
             ("user", self.client.calls[1][1]),
+            ("scan", "myserver"),
         ], self.client.calls)
 
     def test_the_user_payload_is_the_full_master_contract(self):
@@ -262,9 +270,55 @@ class SftpStateTests(unittest.TestCase):
         self.assertEqual(33, payload["uid"])
         self.assertEqual(33, payload["gid"])
         self.assertEqual({"/": ["list"], "/myserver": ["*"]}, payload["permissions"])
-        self.assertEqual([{"name": "myserver", "virtual_path": "/myserver"}], payload["virtual_folders"])
+        self.assertEqual([{
+            "name": "myserver",
+            "virtual_path": "/myserver",
+            "quota_size": 0,
+            "quota_files": 0,
+        }], payload["virtual_folders"])
         self.assertEqual(["ssh-ed25519 " + "A" * 60 + " user@example"], payload["public_keys"])
         self.assertNotIn("password", payload)
+
+    def test_folder_quota_and_read_only_are_applied(self):
+        folders = [{
+            "name": "myserver",
+            "server_id": SERVER_ID,
+            "quota_bytes": 1048576,
+            "read_only": True,
+        }]
+        self.node.apply_state(make_state([make_user(folders=folders)]), {SERVER_ID}, server_path)
+        payload = self.client.calls[1][1]
+
+        self.assertEqual({
+            "name": "myserver",
+            "virtual_path": "/myserver",
+            "quota_size": 1048576,
+            "quota_files": 0,
+        }, payload["virtual_folders"][0])
+        self.assertEqual(["list", "download"], payload["permissions"]["/myserver"])
+
+    def test_invalid_folder_quota_or_read_only_is_rejected(self):
+        for bad in ({"quota_bytes": -1}, {"quota_bytes": True},
+                    {"quota_bytes": "1"}, {"read_only": "yes"}):
+            folders = [{"name": "myserver", "server_id": SERVER_ID, **bad}]
+            with self.assertRaises(sftp.SftpError):
+                self.node.apply_state(make_state([make_user(folders=folders)]), {SERVER_ID}, server_path)
+
+    def test_folder_quota_scan_is_throttled_and_retried_after_interval(self):
+        self.node.apply_state(make_state(), {SERVER_ID}, server_path)
+        self.client.calls.clear()
+        self.node.apply_state(make_state(), {SERVER_ID}, server_path)
+        self.assertEqual([], self.client.calls)
+        self.node._last_quota_scan = time.monotonic() - sftp.QUOTA_SYNC_INTERVAL_SECONDS - 1
+        self.node.apply_state(make_state(), {SERVER_ID}, server_path)
+        self.assertEqual([("scan", "myserver")], self.client.calls)
+
+    def test_a_failed_quota_scan_does_not_stop_the_state_apply(self):
+        self.client.fail_scan = True
+        with self.assertLogs("craftpilot.runtime_agent", level="WARNING") as captured:
+            self.node.apply_state(make_state(), {SERVER_ID}, server_path)
+        self.assertTrue(any("sftp_quota_scan_failed" in line for line in captured.output))
+        self.assertTrue(any(call[0] == "user" for call in self.client.calls))
 
     def test_a_user_without_keys_is_not_created_and_loses_an_existing_account(self):
         self.client.users = [{"username": "u42"}]
@@ -595,6 +649,21 @@ class SftpGoClientTests(unittest.TestCase):
         opener = FakeOpener([{"access_token": "t" * 20}, b""])
         client = sftp.SftpGoClient("http://sftp:8080", "admin", "p" * 40, opener=opener)
         self.assertEqual({}, client._call("POST", "/api/v2/users"))
+
+    def test_scan_folder_posts_scan_and_accepts_missing_or_conflict(self):
+        opener = FakeOpener([
+            {"access_token": "t" * 20},
+            404,
+            409,
+            {"message": "Scan started"},
+        ])
+        client = sftp.SftpGoClient("http://sftp:8080", "admin", "p" * 40, opener=opener)
+        client.scan_folder("myserver")
+        client.scan_folder("myserver")
+        client.scan_folder("myserver")
+        self.assertEqual("POST", opener.requests[1].get_method())
+        self.assertTrue(opener.requests[1].full_url.endswith(
+            "/api/v2/quotas/folders/myserver/scan"))
 
 
 class MemoryStateStore:
