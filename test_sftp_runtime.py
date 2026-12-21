@@ -313,6 +313,19 @@ class SftpStateTests(unittest.TestCase):
         self.node.apply_state(make_state(), {SERVER_ID}, server_path)
         self.assertEqual([("scan", "myserver")], self.client.calls)
 
+    def test_a_new_state_revision_scans_immediately(self):
+        self.node.apply_state(make_state(), {SERVER_ID}, server_path)
+        self.client.calls.clear()
+        self.node.apply_state(make_state(revision="rev-2"), {SERVER_ID}, server_path)
+        self.assertIn(("scan", "myserver"), self.client.calls)
+
+    def test_an_incomplete_password_apply_does_not_rescan_same_revision(self):
+        state = make_state([make_user(password_set=True, password_revision=1)])
+        self.node.apply_state(state, {SERVER_ID}, server_path, passwords_complete=False)
+        self.client.calls.clear()
+        self.node.apply_state(state, {SERVER_ID}, server_path, passwords_complete=False)
+        self.assertFalse(any(call[0] == "scan" for call in self.client.calls))
+
     def test_a_failed_quota_scan_does_not_stop_the_state_apply(self):
         self.client.fail_scan = True
         with self.assertLogs("craftpilot.runtime_agent", level="WARNING") as captured:

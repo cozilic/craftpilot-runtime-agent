@@ -372,6 +372,7 @@ class SftpNode:
         self._last_start_attempt = 0.0
         self._container_restarted = False
         self._last_quota_scan: float | None = None
+        self._last_quota_scan_revision: str | None = None
 
     # -- livscykel ---------------------------------------------------------
 
@@ -558,7 +559,7 @@ class SftpNode:
 
         revision, users = self._parse_state(state)
         if revision == self._last_revision and not self._container_restarted:
-            self._sync_folder_quotas(users)
+            self._sync_folder_quotas(users, revision)
             return list(self._last_status)
 
         client = self._client_instance()
@@ -673,7 +674,7 @@ class SftpNode:
                 client.delete_user(username)
                 next_revisions.pop(username, None)
 
-        self._sync_folder_quotas(users)
+        self._sync_folder_quotas(users, revision)
 
         if len(status_reports) > MAX_STATUS_USERS:
             LOGGER.warning("sftp_status_too_many_users count=%d", len(status_reports))
@@ -686,17 +687,23 @@ class SftpNode:
             self._container_restarted = False
         return list(status_reports)
 
-    def _sync_folder_quotas(self, users: list[dict[str, Any]]) -> None:
-        """Låt SFTPGo skanna mapparnas faktiska utrymme (högst var 5:e minut)."""
+    def _sync_folder_quotas(self, users: list[dict[str, Any]], revision: str) -> None:
+        """Låt SFTPGo skanna mapparnas faktiska utrymme.
+
+        Varje ny state-revision skannas direkt efter apply; samma revision
+        skannas om högst var 5:e minut.
+        """
 
         names = sorted({folder["name"] for entry in users for folder in entry["folders"]})
         if not names:
             return
         now = time.monotonic()
         if (self._last_quota_scan is not None
+                and self._last_quota_scan_revision == revision
                 and now - self._last_quota_scan < QUOTA_SYNC_INTERVAL_SECONDS):
             return
         self._last_quota_scan = now
+        self._last_quota_scan_revision = revision
         client = self._client_instance()
         for name in names:
             try:
